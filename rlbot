@@ -1,0 +1,192 @@
+import math
+import random
+from rlbot.agents.base_agent import BaseAgent, SimpleControllerState
+from rlbot.utils.structures.game_data_struct import GameTickPacket
+
+# --- 1. VECTOR MATH HELPER (Essential for accuracy) ---
+class Vec3:
+    def __init__(self, x=0, y=0, z=0):
+        self.x = float(x)
+        self.y = float(y)
+        self.z = float(z)
+    def __add__(self, val): return Vec3(self.x + val.x, self.y + val.y, self.z + val.z)
+    def __sub__(self, val): return Vec3(self.x - val.x, self.y - val.y, self.z - val.z)
+    def __mul__(self, val): return Vec3(self.x * val, self.y * val, self.z * val)
+    def length(self): return math.sqrt(self.x**2 + self.y**2 + self.z**2)
+    def normalize(self):
+        l = self.length()
+        return Vec3(self.x/l, self.y/l, self.z/l) if l != 0 else Vec3(0,0,0)
+    def dot(self, val): return self.x * val.x + self.y * val.y + self.z * val.z
+    def cross(self, val):
+        return Vec3(
+            self.y * val.z - self.z * val.y,
+            self.z * val.x - self.x * val.z,
+            self.x * val.y - self.y * val.x
+        )
+
+class Orientation:
+    def __init__(self, rotation):
+        self.yaw = rotation.yaw
+        self.roll = rotation.roll
+        self.pitch = rotation.pitch
+        cr = math.cos(self.roll); sr = math.sin(self.roll)
+        cp = math.cos(self.pitch); sp = math.sin(self.pitch)
+        cy = math.cos(self.yaw); sy = math.sin(self.yaw)
+        self.forward = Vec3(cp * cy, cp * sy, sp)
+        self.right = Vec3(cy*sr*sp - cr*sy, sy*sr*sp + cr*cy, -cp*sr)
+        self.up = Vec3(-cr*cy*sp - sr*sy, -cr*sy*sp + sr*cy, cp*cr)
+
+# --- 2. THE BOT ---
+class MyBot(BaseAgent):
+    def initialize_agent(self):
+        self.controller = SimpleControllerState()
+        self.fake_timer = 0
+        self.faking = False
+        self.has_flip = True
+
+    def get_output(self, packet: GameTickPacket) -> SimpleControllerState:
+        # DATA SETUP
+        my_car = packet.game_cars[self.index]
+        car_loc = Vec3(my_car.physics.location.x, my_car.physics.location.y, my_car.physics.location.z)
+        car_vel = Vec3(my_car.physics.velocity.x, my_car.physics.velocity.y, my_car.physics.velocity.z)
+        car_rot = my_car.physics.rotation
+        car_ori = Orientation(car_rot)
+        
+        ball_loc = Vec3(packet.game_ball.physics.location.x, packet.game_ball.physics.location.y, packet.game_ball.physics.location.z)
+        ball_vel = Vec3(packet.game_ball.physics.velocity.x, packet.game_ball.physics.velocity.y, packet.game_ball.physics.velocity.z)
+        
+        opponent = packet.game_cars[1 - self.index]
+        opp_loc = Vec3(opponent.physics.location.x, opponent.physics.location.y, opponent.physics.location.z)
+
+        my_goal_y = -5120 if self.team == 0 else 5120
+        enemy_goal_y = 5120 if self.team == 0 else -5120
+
+        # --- 3. MECHANICS OVERRIDES (High Skill) ---
+        
+        # A. HORSE DASH / WALL DASH (Speed on walls)
+        if my_car.has_wheel_contact and abs(car_loc.x) > 4000 and car_vel.length() > 1000:
+             if self.execute_wall_dash(car_ori):
+                 return self.controller
+
+        # B. FLIP RESET (Aerial Mechanics)
+        is_air = not my_car.has_wheel_contact
+        dist_ball = (ball_loc - car_loc).length()
+        if is_air and ball_loc.z > 800 and dist_ball < 400:
+            return self.execute_flip_reset(car_loc, ball_loc, car_ori)
+
+        # C. SMART PINCH LOGIC (Math Checked)
+        # Check 1: Is ball near wall?
+        if abs(ball_loc.x) > 3900 and abs(ball_loc.y) < 4500:
+            # Check 2: Calculate vector to goal
+            goal_target = Vec3(0, enemy_goal_y, 0)
+            ball_to_goal = (goal_target - ball_loc).normalize()
+            car_to_ball = (ball_loc - car_loc).normalize()
+            
+            # Check 3: "The Math Check"
+            # We use Dot Product. If > 0.3, our car is roughly behind the ball 
+            # relative to the goal. If < 0, we are on the wrong side and would pinch own-goal.
+            alignment = car_to_ball.dot(ball_to_goal)
+            
+            if alignment > 0.3:
+                # Math is right: Pinch is viable.
+                target = self.get_pinch_target(ball_loc)
+                self.drive_to(target, car_loc, car_rot, car_vel, 2300, True)
+                return self.controller
+
+        # --- 4. STRATEGY (Positioning & Shooting) ---
+        target_location = ball_loc
+        target_speed = 2300
+        do_boost = True
+
+        # FAKES
+        if self.faking:
+            self.fake_timer -= 1
+            if self.fake_timer <= 0: self.faking = False
+            self.controller.throttle = -1.0
+            self.controller.boost = False
+            return self.controller
+        
+        dist_opp_ball = (opp_loc - ball_loc).length()
+        if dist_ball < 1000 and dist_opp_ball < 1000 and random.randint(0, 100) > 98:
+             if abs(ball_loc.y - my_goal_y) > 2000:
+                 self.faking = True
+                 self.fake_timer = 30 # 0.5 seconds
+
+        # DEFENSE / ATTACK STATE
+        ball_headed_my_goal = (ball_vel.y > 0 and self.team == 0) or (ball_vel.y < 0 and self.team == 1)
+        i_am_closer = dist_ball < dist_opp_ball
+        
+        if not i_am_closer and ball_headed_my_goal:
+            # Shadow Defense
+            target_location = Vec3(0, my_goal_y * 0.9, 0) 
+        
+        elif (ball_loc.y - car_loc.y) * (1 if self.team == 1 else -1) > 0 and (car_loc - opp_loc).length() < 800:
+            # Revenge Demo
+            target_location = opp_loc 
+            
+        elif my_car.boost < 30 and abs(ball_loc.y - my_goal_y) > 3000 and not i_am_closer:
+             # Safe Boost Steal
+             boosts = [Vec3(3584, 0, 0), Vec3(-3584, 0, 0), Vec3(3072, 4096, 0), Vec3(-3072, 4096, 0)]
+             closest_pad = min(boosts, key=lambda p: (car_loc - p).length())
+             target_location = closest_pad
+             
+        else:
+            # PERFECT SHOT ALIGNMENT
+            # Calculate the line from the center of enemy goal through the ball
+            goal_target = Vec3(0, enemy_goal_y, 0)
+            ball_to_goal = (goal_target - ball_loc).normalize()
+            
+            # Target a point "behind" the ball along that line
+            # Multiplier 95 puts us just slightly inside the hit box for power
+            perfect_hit_pos = ball_loc - (ball_to_goal * 95)
+            target_location = perfect_hit_pos
+
+        self.drive_to(target_location, car_loc, car_rot, car_vel, target_speed, do_boost)
+        return self.controller
+
+    # --- HELPER FUNCTIONS ---
+    def execute_wall_dash(self, ori):
+        if random.randint(0, 10) > 8:
+            self.controller.jump = True
+            self.controller.pitch = -1.0 
+        else:
+            self.controller.jump = False
+        return False 
+
+    def execute_flip_reset(self, car_pos, ball_pos, car_ori):
+        target_vec = (car_pos - ball_pos).normalize()
+        local_target = Vec3(
+            target_vec.dot(car_ori.forward),
+            target_vec.dot(car_ori.right),
+            target_vec.dot(car_ori.up)
+        )
+        self.controller.pitch = -local_target.x * 3
+        self.controller.yaw = local_target.y * 3
+        self.controller.roll = 0
+        self.controller.throttle = 1.0 
+        self.controller.boost = False
+        return self.controller
+
+    def get_pinch_target(self, ball_loc):
+        # Aim slightly into the wall (offset by 50 units) to crush the ball
+        sign = 1 if ball_loc.x > 0 else -1
+        pinch_offset = Vec3(sign * 50, 0, 0)
+        return ball_loc + pinch_offset
+
+    def drive_to(self, target, car, rot, vel, target_speed, boost_allowed):
+        direction = target - car
+        local_target = Vec3(
+            math.cos(rot.yaw) * direction.x + math.sin(rot.yaw) * direction.y,
+            math.cos(rot.yaw) * direction.y - math.sin(rot.yaw) * direction.x, 
+            0
+        )
+        angle = math.atan2(local_target.y, local_target.x)
+        self.controller.steer = max(-1.0, min(1.0, angle * 5.0))
+        current_speed = vel.length()
+        if abs(angle) > 1.5 or current_speed > target_speed:
+            self.controller.throttle = -1.0
+            self.controller.boost = False
+        else:
+            self.controller.throttle = 1.0
+            self.controller.boost = boost_allowed and abs(angle) < 0.3 and current_speed < target_speed
+        self.controller.handbrake = abs(angle) > 2.0
